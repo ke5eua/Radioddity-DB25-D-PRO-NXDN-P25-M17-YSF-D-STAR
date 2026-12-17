@@ -501,6 +501,7 @@ def main():
 	ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 	ap.add_argument('--tree', type=Path,
 	                help='dedicated build directory (must be empty on first use)')
+	ap.add_argument('--board', choices=('dm32', 'db25d'), default='dm32', help='target board (default: dm32)')
 	ap.add_argument('--cross', default=os.environ.get('CROSS', str(ROOT / 'toolchain/bin/csky-elf-')))
 	ap.add_argument('--extension', action='append', default=[], choices=(
 		'units', 'saver', 'p25-gps', 'p25-alias', 'dstar-gps', 'ysf-gps', 'm17-gps', 'caller-details', 'networks',
@@ -537,6 +538,8 @@ def main():
 	ap.add_argument('--monitor-cw-tests-only', action='store_true',
 	                help='run native Monitor Scan/CW regression tests without fetching or building firmware')
 	args = ap.parse_args()
+	if args.board != 'dm32' and (args.p25_phase2 or args.bench_tx_1p25m):
+		ap.error('P25 Phase 2 and 1.25 m bench profiles are DM-32-specific')
 	if args.p25_phase2_calibration and not args.p25_phase2:
 		ap.error('--p25-phase2-calibration requires --p25-phase2')
 	if args.p25_phase2 and 'p25' in args.without:
@@ -674,12 +677,17 @@ def main():
 	if args.p25_phase2:
 		run('git', 'apply', '--binary', PATCH_DIR / 'data-rx.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
+	if args.board == 'db25d':
+		run('git', 'apply', '--binary', PATCH_DIR / 'db25d-speaker-output.patch', cwd=tree)
+		run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# Pack the final generated UI assets, without dropping languages or visual styles.
 	run('python3', ROOT / 'tools/pack_ui_assets.py', tree, cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'lossless-ui-decode.patch', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
 	git_time = out('git', 'log', '-1', '--format=%ct', 'HEAD', cwd=ROOT)
+	if args.board == 'db25d':
+		version += '-spk'
 	p25_phase2_options = ()
 	if args.p25_phase2:
 		version += '-p25p2'
@@ -728,7 +736,7 @@ def main():
 	if 'repeaters' in extra:
 		options['REPEATER_LIST'] = 'y'
 	lto_options = ('LTO=1',) if args.lto or args.variant == 'full' else ()
-	run('make', '-j%d' % args.jobs, 'BOARD=dm32', 'CROSS=' + args.cross, 'GITVERSION=' + version,
+	run('make', '-j%d' % args.jobs, 'BOARD=' + args.board, 'CROSS=' + args.cross, 'GITVERSION=' + version,
 	    'GITDIRTY=', 'RFOUNDRY_GIT_TIME=' + git_time, 'RFOUNDRY_PRESET=' + preset, *variant, *bench_options, *lto_options,
 	    *(f'CONFIG_{name}={value}' for name, value in options.items()), *dstar_options, *p25_phase2_options, 'all', 'stack-check', cwd=tree)
 

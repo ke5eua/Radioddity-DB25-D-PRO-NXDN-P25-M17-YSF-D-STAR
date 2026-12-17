@@ -1,0 +1,443 @@
+--- a/boards/db25d/radio_db25d.c
++++ b/boards/db25d/radio_db25d.c
+@@ -225,6 +225,8 @@
+ static volatile bool pcm_on;	// the modem plays CPU samples (a beep, DMR voice): db25d_speaker_pcm()
+ static volatile bool warm_on;	// the core's amplifier hang (hal_audio_t.speaker_warm): the amplifier on, the source muted
+ 
++static uint8_t speaker_pin = PIN_SPK_MIC;
++
+ // PTC18 picks what the speaker amplifier hears (3.3): high for the main chip's AF (FM), low for the modem's line out
+ // (DMR voice and beeps, as the stock firmware's call start and beeps do)
+ static void speaker_source(void)
+@@ -239,18 +241,31 @@
+ // the amplifier on with the source muted: its enable pops (3.3), so within the hang a beep or call adds no pop
+ static void speaker_pins(void)
+ {
++	uint32_t s = hrc_irq_save();	// the audio task also updates the pins
+ 	bool allowed = !(transmitting && mode != RADIO_MODE_DMR) && !vol_muted;
+ 	bool on = (audio_open || pcm_on) && allowed;
+-	bool amp = (on || warm_on) && allowed;
+-	uint32_t s = hrc_irq_save();	// also called from the audio task (db25d_speaker_pcm): the pin writes are read-modify-write
++	// The hand-mic enable darkens the backlight, so release it as soon as playback stops.
++	bool amp = on || (speaker_pin == PIN_SPK_BODY && warm_on && allowed);
+ 	if (!amp) {
+-		hrc_pin_write(PIN_SPK_BODY, true);
++		hrc_pin_write(speaker_pin, true);
+ 	}
+ 	speaker_source();
+ 	hrc_pin_write(PIN_SPK_SOURCE, !on);
+ 	hrc_pin_write(PIN_MIC_PATH, on);
+ 	if (amp) {
+-		hrc_pin_write(PIN_SPK_BODY, false);
++		hrc_pin_write(speaker_pin, false);
++	}
++	hrc_irq_restore(s);
++}
++
++static void speaker_select(bool built_in)
++{
++	uint8_t pin = built_in ? PIN_SPK_BODY : PIN_SPK_MIC;
++	uint32_t s = hrc_irq_save();
++	if (speaker_pin != pin) {
++		hrc_pin_write(speaker_pin, true);
++		speaker_pin = pin;
++		speaker_pins();
+ 	}
+ 	hrc_irq_restore(s);
+ }
+@@ -509,7 +524,7 @@
+ 	// PTB14 raised here instead, the speaker popped at every key-up. That the microphone still reaches the chip is unchecked
+ 	db25d_main_af(DB25D_AF_MUTE);
+ 	hrc_pin_write(PIN_SPK_SOURCE, true);
+-	hrc_pin_write(PIN_SPK_BODY, true);
++	hrc_pin_write(speaker_pin, true);
+ 	hrc_pin_write(PIN_MIC_PATH, false);
+ 	// RX paths off (PTA23 stays high until the PA is selected)
+ 	hrc_pin_write(PIN_RX_FRONT_END, false);
+@@ -702,8 +717,7 @@
+ 	st->tone_ok = db25d_main_tone_heard(last_css_raw, rx_tone.type);
+ }
+ 
+-// The stock audio-on and audio-off steps (hardware-db25d.md 3.3) with the body speaker only. The mic speaker stays off:
+-// its pin low also darkens the backlight
++// The audio-on and audio-off steps for the selected speaker (hardware-db25d.md 3.3).
+ static void audio(bool on)
+ {
+ 	audio_open = on;
+@@ -779,6 +793,7 @@
+ 	.status = status,
+ 	.audio = audio,
+ 	.volume = volume,
++	.speaker_select = speaker_select,
+ 	.volume_pcm = true,	// the modem's line out gain scales DMR voice and beeps (vol_dac)
+ 	.tx_tone = tx_tone,
+ 	.tx_tail = tx_tail,
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -9202,6 +9202,8 @@
+ {
+ 	master_power = st->master_power;
+ 	sm->vol_step = radio_volume_step(st->volume);
++	if (board.radio != NULL && board.radio->speaker_select != NULL)
++		board.radio->speaker_select(st->speaker_built_in == 1);
+ 	if (st->squelch <= RADIO_SQUELCH_MAX && sm->base_squelch != st->squelch) {
+ 		sm->base_squelch = st->squelch;
+ 		if (!sm->temp_squelch || squelch_inherits_default(sm, &sm->view.ch)) {
+--- a/core/settings/settings.h
++++ b/core/settings/settings.h
+@@ -279,7 +279,8 @@
+ 	int8_t digital_bass_db, digital_treble_db; // previously zero-filled padding
+ 	uint8_t rs_airband_step;	// radio_settings_t.airband_step + 1, 0 = the default (25 kHz); appended
+ 	uint8_t rs_scan_start;	// 0 low, 1 current, 2 last, formerly zero padding
+-	uint8_t reserved_airband[2];	// keeps the record free of padding (settings-store.md 3)
++	uint8_t speaker_built_in;	// 0 hand mic, 1 built-in speaker on boards with speaker_select
++	uint8_t reserved_airband;	// keeps the record free of padding (settings-store.md 3)
+ } settings_t;
+ 
+ // Pages: settings_t is stored as records of SETTINGS_PAGE_BYTES each (settings-store.md 2.1). Only the pages its size
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -7186,3 +7186,18 @@
+ msgctxt "SHARE_ERR_OFFER_GONE"
+ msgid "The offer is gone"
+ msgstr "La oferta ya no existe"
++
++#: core/ui/ui_menus.c
++msgctxt "SET_VALUE_AUDIO_HAND_MIC"
++msgid "Hand mic"
++msgstr "Mic. mano"
++
++#: core/ui/ui_menus.c
++msgctxt "SET_VALUE_AUDIO_BUILT_IN"
++msgid "Built-in"
++msgstr "Integrado"
++
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_AUDIO_OUTPUT"
++msgid "Audio output"
++msgstr "Salida de audio"
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -7186,3 +7186,18 @@
+ msgctxt "SHARE_ERR_OFFER_GONE"
+ msgid "The offer is gone"
+ msgstr "L'offre a expiré"
++
++#: core/ui/ui_menus.c
++msgctxt "SET_VALUE_AUDIO_HAND_MIC"
++msgid "Hand mic"
++msgstr "Micro main"
++
++#: core/ui/ui_menus.c
++msgctxt "SET_VALUE_AUDIO_BUILT_IN"
++msgid "Built-in"
++msgstr "Intégré"
++
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_AUDIO_OUTPUT"
++msgid "Audio output"
++msgstr "Sortie audio"
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -7186,3 +7186,18 @@
+ msgctxt "SHARE_ERR_OFFER_GONE"
+ msgid "The offer is gone"
+ msgstr "L'offerta non c'è più"
++
++#: core/ui/ui_menus.c
++msgctxt "SET_VALUE_AUDIO_HAND_MIC"
++msgid "Hand mic"
++msgstr "Microfono palmare"
++
++#: core/ui/ui_menus.c
++msgctxt "SET_VALUE_AUDIO_BUILT_IN"
++msgid "Built-in"
++msgstr "Integrato"
++
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_AUDIO_OUTPUT"
++msgid "Audio output"
++msgstr "Uscita audio"
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -7188,3 +7188,18 @@
+ msgctxt "SHARE_ERR_OFFER_GONE"
+ msgid "The offer is gone"
+ msgstr "该邀请已失效"
++
++#: core/ui/ui_menus.c
++msgctxt "SET_VALUE_AUDIO_HAND_MIC"
++msgid "Hand mic"
++msgstr "麦克风扬声器"
++
++#: core/ui/ui_menus.c
++msgctxt "SET_VALUE_AUDIO_BUILT_IN"
++msgid "Built-in"
++msgstr "内置"
++
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_AUDIO_OUTPUT"
++msgid "Audio output"
++msgstr "音频输出"
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -9576,8 +9576,15 @@
+ static const tr_id_t n_fm_mdc_when[] = { TRN(VALUE_OFF, "Off"), TRN(VALUE_AT_START, "At start"),
+ 	TRN(VALUE_AT_END, "At end"), TRN(VALUE_START_AND_END, "Start and end") };
+ #endif
++static const int16_t v_audio_output[] = { 0, 1 };
++static const tr_id_t n_audio_output[] = {
++	TRN(SET_VALUE_AUDIO_HAND_MIC, "Hand mic"), TRN(SET_VALUE_AUDIO_BUILT_IN, "Built-in"),
++};
++
+ static const set_item_t s_sound[] = {
+ 	NUMBER(TRN(TITLE_VOLUME, "Volume"), "speaker loudness", UI_SET_VOLUME, 0, RADIO_VOLUME_MAX, 1, NULL),
++	LIST(TRN(SET_LABEL_AUDIO_OUTPUT, "Audio output"), "speaker routing hand mic", UI_SET_AUDIO_OUTPUT,
++	     v_audio_output, n_audio_output),
+ 	TOGGLE(TRN(SET_LABEL_KEY_TONES, "Key tones"), "beep", UI_SET_KEY_TONES),
+ 	NUMBER(TRN(SET_LABEL_TONE_VOLUME, "Tone volume"), NULL, UI_SET_TONE_VOLUME, 0, 10, 1, NULL),
+ 	TOGGLE(TRN(SET_LABEL_TALK_PERMIT_TONE, "Talk permit tone"), NULL, UI_SET_TALK_PERMIT),
+@@ -9964,6 +9971,8 @@
+ #endif
+ 	if (s->type != ST_ACTION && s->id == UI_SET_VOLUME)
+ 		return !(feats() & UI_FEAT_VOLUME);	// a knob sets the volume on the other radios
++	if (s->type != ST_ACTION && s->id == UI_SET_AUDIO_OUTPUT)
++		return !(feats() & UI_FEAT_AUDIO_OUTPUT);
+ 	if (s->type != ST_ACTION && s->id == UI_SET_KNOB_WHEN_LOCKED)
+ 		return !(feats() & UI_FEAT_VOLUME_KNOB);	// only where the MCU reads the knob
+ 	if (s->type != ST_ACTION && s->id == UI_SET_BCAST_STEP)
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -71,6 +71,7 @@
+ #define UI_FEAT_YSF		(1u << 24)	// YSF on this board (CONFIG_YSF, radio_ysf_fits): the same
+ #define UI_FEAT_M17		(1u << 25)	// M17 on this board (CONFIG_M17, radio_m17_fits): the same
+ #define UI_FEAT_DSTAR		(1u << 26)
++#define UI_FEAT_AUDIO_OUTPUT	(1u << 29)	// speaker choice (hal_radio_t.speaker_select)
+ #define UI_FEAT_LRRP		(1u << 28)	// DMR immediate position request
+ bool ui_svc_auto_map_store(uint32_t control, uint8_t protocol, uint16_t channel, uint32_t hz);
+ uint32_t ui_svc_features(void);
+@@ -522,6 +523,7 @@
+ 	UI_SET_AIRBAND_STEP,
+ 	UI_SET_SCAN_START, UI_SET_SCAN_RESUME, UI_SET_SCAN_HOLD,
+ 	UI_SET_ALIAS_FORMAT,
++	UI_SET_AUDIO_OUTPUT,	// 0 hand mic, 1 built-in speaker
+ 	UI_SET_COUNT
+ } ui_setting_t;
+ 
+--- a/core/ui/ui_svc_radio.c
++++ b/core/ui/ui_svc_radio.c
+@@ -445,6 +445,7 @@
+ 	return (CONFIG_SCAN ? UI_FEAT_SCAN : 0) | (CONFIG_DMR_ROAMING ? UI_FEAT_ROAMING : 0) |
+ 	       (motor ? UI_FEAT_VIBRATE : 0) | (radio_volume_soft() ? UI_FEAT_VOLUME : 0) |
+ 	       (knob ? UI_FEAT_VOLUME_KNOB : 0) |
++	       (board.radio != NULL && board.radio->speaker_select != NULL ? UI_FEAT_AUDIO_OUTPUT : 0) |
+ 	       (radio_bcast_capable() ? UI_FEAT_BCAST : 0) | (CONFIG_POSITION && board_has_gps() ? UI_FEAT_GPS : 0) |
+ 	       (ref_trim_available() ? UI_FEAT_REF_TRIM : 0) |
+ #if CONFIG_P25
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -206,6 +206,9 @@
+ 	case UI_SET_VOLUME:
+ 		settings_read(&st);
+ 		return radio_volume_step(st.volume);
++	case UI_SET_AUDIO_OUTPUT:
++		settings_read(&st);
++		return st.speaker_built_in == 1;
+ 	case UI_SET_KNOB_WHEN_LOCKED:
+ 		settings_read(&st);
+ 		return (st.sound_flags & SETTINGS_KNOB_LOCK) == 0;	// stored as the lock, shown as the knob working
+@@ -794,6 +797,14 @@
+ 		settings_end(hal_millis());
+ 		radio_req_volume((uint8_t)clamp16(value, 0, RADIO_VOLUME_MAX));	// in force now, not at the next reload
+ 		return true;
++	case UI_SET_AUDIO_OUTPUT:
++		if (board.radio == NULL || board.radio->speaker_select == NULL || (value != 0 && value != 1))
++			return false;
++		st = settings_begin();
++		st->speaker_built_in = (uint8_t)value;
++		settings_end(hal_millis());
++		radio_req_reload();
++		return true;
+ 	case UI_SET_BRIGHTNESS:
+ 		st = settings_begin();
+ 		st->brightness = (uint8_t)(value < 10 ? 10 : value > 100 ? 100 : value);
+--- a/docs/spec/hardware-db25d.md
++++ b/docs/spec/hardware-db25d.md
+@@ -121,7 +121,7 @@
+ | PTA17 (17) | Unused, set high at init |
+ | PTB0, PTB1 (32, 33) | Status LEDs, high = on: PTB0 green, PTB1 red (measured) |
+ | PTB14, PTB15 (46, 47) | Audio path selects: audio on = PTB14 high, PTB15 low; off = PTB14 low, PTB15 high |
+-| PTA15, PTA24 (15, 24) | Speaker enables, low = on: PTA24 the body speaker, PTA15 the mic speaker. Both high when audio is off. IO_DIPLEX1 bits 11 and 12 set (GPIO). **PTA15 low also darkens the LCD backlight** on the owner's radio, so RadioFoundry keeps it high and drives the body speaker only (measured) |
++| PTA15, PTA24 (15, 24) | Speaker enables, low = on: PTA24 the body speaker, PTA15 the mic speaker. Both high when audio is off. IO_DIPLEX1 bits 11 and 12 set (GPIO). **PTA15 low also darkens the LCD backlight** on the owner's radio, so the hand-mic enable is released when playback stops; Settings > Sound > Audio output selects hand mic (default) or the body speaker (new route not bench verified) |
+ | PTC18 (82) | Speaker source: high next to every main-chip AF on and side tone (analog squelch open, tone burst), low for the modem's audio (DMR call start, beeps, call end). Taken to select the main chip's AF (high) or the modem's line out (low) for the amplifier. RadioFoundry drives it low in DMR, high otherwise |
+ | PTA19 (19) | FM broadcast audio enable |
+ | ADC 2 | Board ID: display bus mode |
+@@ -139,7 +139,7 @@
+ 
+ Switching the amplifier on (PTA24 low) pops, whatever the order of the other speaker pins (measured). So the board
+ gives the radio core an amplifier hang (`hal_audio_t.speaker_warm`, `speaker_hang_s` 5 s, `radio-features.md` 4):
+-after a key, PTT, reception or beep, PTA24 stays low with the source muted (PTB15 high) for 5 s, and the beeps and
++with the body speaker selected, after a key, PTT, reception or beep, PTA24 stays low with the source muted (PTB15 high) for 5 s, and the beeps and
+ calls in that time play without the enable's pop. Only the first sound after a quiet spell still pops. On the radio
+ the debug link's `beep.warm` went to 1 on a key and on a beep and back to 0 after 5 s, and the warm beeps carried no
+ pop at the amplifier's turn-on (measured; `test_speaker_beeps`, a microphone at the speaker).
+--- a/docs/spec/radio-features.md
++++ b/docs/spec/radio-features.md
+@@ -689,6 +689,8 @@
+ | Knob position | `radio_view_t.volume_knob`: the knob's 0..100 % with the same 2 % filter, in force or not (also while held), -1 without a knob the MCU reads. While held, a change shows the unlock hint, as a key does. `radio_volume_knob()` (`UI_FEAT_VOLUME_KNOB`) says whether the board has such a knob; Settings > Key lock > Knob when locked (`UI_SET_KNOB_WHEN_LOCKED`) is shown only then |
+ | Beeps | Key and status tones keep their own level (Tone volume, 4) and are mixed at the board's speaker path as before |
+ 
++**Audio output.** Boards with `hal_radio_t.speaker_select` expose Settings > Sound > Audio output. The saved preference selects hand mic (0, default) or built-in speaker (1); boards without the hook hide the setting. The radio core applies it on startup and reload.
++
+ **Digital RX level.** With `CONFIG_DIGITAL_RX_TRIM`, Settings > Sound offers **Off (0 dB)**, +6, +12, −6, −12, and −18 dB, **Auto up** and **Auto level**.
+ The saved value takes effect on the next audio block. Positive settings boost decoded voice with saturation at the PCM
+ limits before tone mixing. The trim applies to DMR, NXDN, YSF, P25, M17, and D-STAR on builds with those modes.
+--- a/docs/user/17-settings.md
++++ b/docs/user/17-settings.md
+@@ -36,6 +36,7 @@
+ | Setting | Values | Default | What it does | Status |
+ |---|---|---|---|---|
+ | Key tones | On, Off | On | A short beep on each key press | Works |
++| Audio output | Hand mic / Built-in speaker | Hand mic | Select the speaker on radios with both outputs; the setting is hidden on other radios | Untested on hardware |
+ | Volume | 0 to 16 | 8 | The speaker volume, on radios without a volume knob only (the row is not shown on the others). 0 is mute. The **Volume** key opens a screen that changes it faster ([Radio reference](23-radios.md#key-roles)) | Works |
+ | Digital RX level | 0, −6, −12, −18 dB | 0 dB | Lowers received digital voice before the speaker knob. The knob and the tone level work as usual | Works where offered |
+ | Tone volume | 0 to 10 | 5 | The loudest the radio's beeps get. Beeps follow the speaker volume up to this level, so turning the volume down makes them quieter too | Works |
+--- a/hal/hal_radio.h
++++ b/hal/hal_radio.h
+@@ -49,6 +49,8 @@
+ 	void (*audio)(bool on);
+ 	// Optional: received audio level 0..100 % (radios whose volume knob is read by the MCU, not wired to the amp)
+ 	void (*volume)(uint8_t percent);
++	// Optional speaker selection. False selects the hand mic, true selects the built-in speaker.
++	void (*speaker_select)(bool built_in);
+ 	// With volume: true when that level also scales the PCM speaker path (beeps, DMR voice). False: beeps on the PCM
+ 	// path would ignore it, so the core caps each beep at the volume percent (radio_beep_level)
+ 	bool volume_pcm;
+--- a/tests/host/settingsTest.c
++++ b/tests/host/settingsTest.c
+@@ -638,6 +638,28 @@
+ 	boot();
+ }
+ 
++static void test_speaker_output(void)
++{
++	settings_t s;
++	settings_defaults(&s);
++	CHECK(s.speaker_built_in == 0);
++	power_record(1, 5);
++	settings_read(&s);
++	CHECK(s.speaker_built_in == 0);
++	settings_begin()->speaker_built_in = 1;
++	settings_end(1);
++	CHECK(settings_flush());
++	boot();
++	settings_read(&s);
++	CHECK(s.speaker_built_in == 1);
++	settings_begin()->speaker_built_in = 0;
++	settings_end(2);
++	CHECK(settings_flush());
++	boot();
++	settings_read(&s);
++	CHECK(s.speaker_built_in == 0);
++}
++
+ static void test_settings_power_levels(void)
+ {
+ 	settings_t s;
+@@ -947,6 +969,8 @@
+ 		{ offsetof(settings_t, zone_jrn_kind), 276 },
+ 		{ offsetof(settings_t, dstar_tx_eq), 463 },
+ 		{ offsetof(settings_t, vfo_dmr_type), 464 },
++		{ offsetof(settings_t, speaker_built_in), 470 },
++		{ offsetof(settings_t, reserved_airband), 471 },
+ 	};
+ 	for (unsigned i = 0; i < sizeof(offs) / sizeof(offs[0]); i++) {
+ 		if (offs[i].got != offs[i].want) {
+@@ -1373,6 +1397,7 @@
+ 	test_settings_pages();
+ 	test_settings_gateway_upgrade();
+ 	test_settings_power_levels();
++	test_speaker_output();
+ 	test_settings_bad_records();
+ 	test_settings_worn_sector();
+ 	test_write_across_sectors();
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -2174,6 +2174,7 @@
+ // The volume feature (a radio without a knob: the VOL key, Settings > Sound > Volume) only with the "softvol" token, so
+ // the other screens look as on the radios with a knob
+ static bool soft_volume;
++static bool audio_output;
+ // P25 on this radio (UI_FEAT_P25: the VFO's mode tile offers it) only with the "p25" token; NXDN with "nxdn"
+ static bool p25_radio;
+ static bool nxdn_radio;
+@@ -2214,7 +2215,7 @@
+ #if CONFIG_M17
+ 	       ~(radio_m17_fits() ? 0 : UI_FEAT_M17) &
+ #endif
+-	       ~(soft_volume ? 0 : UI_FEAT_VOLUME) & ~(radio_bcast_capable() ? 0 : UI_FEAT_BCAST) &
++	       ~(soft_volume ? 0 : UI_FEAT_VOLUME) & ~(audio_output ? 0 : UI_FEAT_AUDIO_OUTPUT) & ~(radio_bcast_capable() ? 0 : UI_FEAT_BCAST) &
+ 	       ~(ref_trim ? 0 : UI_FEAT_REF_TRIM) &
+ 	       ~(knob_radio ? 0 : UI_FEAT_VOLUME_KNOB) & ~(p25_radio ? 0 : UI_FEAT_P25) &
+ #if CONFIG_DSTAR
+@@ -3216,6 +3217,8 @@
+ #endif
+ 	load_channel();
+ 	soft_volume = false;
++	audio_output = false;
++	ui_svc_setting_set(UI_SET_AUDIO_OUTPUT, 0);
+ 	view.volume = -1;	// no level passed on yet (power-up)
+ 	view.volume_src = RVOL_KNOB;
+ 	p25_radio = false;
+@@ -3494,6 +3497,7 @@
+ 	else if (strcmp(key, "txpriv") == 0) snprintf(got, sizeof got, "%u", sim_rec.tx_private);
+ 	else if (strcmp(key, "talk") == 0) snprintf(got, sizeof got, "%u", (unsigned)view.dmr.target_id);
+ 	else if (strcmp(key, "vol") == 0) snprintf(got, sizeof got, "%d", (int)ui_svc_setting_get(UI_SET_VOLUME));
++	else if (strcmp(key, "audiooutput") == 0) snprintf(got, sizeof got, "%d", (int)ui_svc_setting_get(UI_SET_AUDIO_OUTPUT));
+ 	else if (strcmp(key, "locked") == 0) snprintf(got, sizeof got, "%u", s.locked);
+ 	else if (strcmp(key, "volhold") == 0) snprintf(got, sizeof got, "%u", vol_held);
+ 	else if (strcmp(key, "query") == 0) snprintf(got, sizeof got, "%s", s.query);
+@@ -4526,6 +4530,10 @@
+ 		step();
+ 		return true;
+ 	}
++	if (strcmp(t, "audiooutput") == 0) {
++		audio_output = true;
++		return true;
++	}
+ 	if (strcmp(t, "softvol") == 0) {	// this radio has no volume knob: the board sets the speaker volume
+ 		soft_volume = true;
+ 		advance(200);
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -1853,6 +1853,9 @@
+ 	{ "V volume from a menu, back returns to it", "softvol ok", "volkey back", "screen=hub", 2, false },
+ 	{ "V a knob radio: no editor", "", "volkey", "screen=home toast=Volume:_use", 1, false },
+ 	{ "V volume is in Settings > Sound", "softvol ok 7", "ok", "shows=Volume", 1, false },
++	{ "Audio output hidden without speaker choice", "softvol ok 7", "ok", "hides=Audio_output", 1, false },
++	{ "Audio output defaults to hand mic", "audiooutput ok 7 ok", "", "audiooutput=0 shows=Audio_output", 0, false },
++	{ "Audio output selects built-in speaker", "audiooutput ok 7 ok", "ok", "audiooutput=1", 1, false },
+ 	// A volume knob the MCU reads ("knob:<percent>"): Settings > Key lock > Knob when locked, on by default
+ 	{ "V knob: the option is in Settings > Key lock", "knob:50 ok 7 9", "down down", "focus=Knob_when_locked", 2, false },
+ 	{ "V knob: no option without a knob", "ok 7 9", "down down", "focus=Auto_lock", 2, false },
+--- a/boards/db25d/board.mk
++++ b/boards/db25d/board.mk
+@@ -13,6 +13,8 @@
+ MCU_DEFS   := -DHRC_HOST_UART=1 -DHRC_LOADER_CPU_HZ=72000000u
+ # 2 MB program flash (hardware-db25d.md 2): the debug link's READ_MEM window over it (platform/hrc7000/mem_window.h)
+ MCU_DEFS   += -DHRC_XIP_FLASH_SIZE=0x200000u
++# The full overlay needs more startup stack (make stack-check); preserve the original heap headroom.
++MCU_DEFS   += -DSTART_TASK_STACK=768 -DconfigTOTAL_HEAP_SIZE=41472
+ ifeq ($(DB25D_FULL_CLOCK),1)
+ MCU_DEFS   += -DHRC_CPU_HZ=168000000u
+ else
+--- a/docs/spec/settings-store.md
++++ b/docs/spec/settings-store.md
+@@ -181,6 +181,7 @@
+ | Black/orange theme | `home_flags` bit 3 selects theme 4. The original theme byte keeps its two palette bits and the crash-contact bits above them; theme 4 stores Dark in the original palette bits so older firmware has a valid fallback. `settings_theme()` and `settings_set_theme()` handle both parts. The layout and existing field offsets do not change. |
+ | Digital RX level | Page 1 uses the former `reserved_ui` byte as `digital_rx_trim`, 0 for the original level, 1–3 for attenuation, 4–5 for boost in 6 dB steps, 6 for Auto up (a gain for quiet voices) or 7 for Auto level (a gain that levels every talker). An older record or an unknown value keeps the original level, so a firmware without Auto reads 6 and 7 as 0 dB. |
+ | talk permit style | The appended `rs_permit_style` byte lets the owner pick a chirp or three beeps across modes. Zero keeps each mode's original behavior. The existing flags still store talk-permit enable and FM roger beep. |
++| audio output | Page 1, byte 470 (was reserved): `speaker_built_in`, 0 hand mic (default), 1 built-in speaker. The size and other offsets are unchanged; only boards with a speaker choice use it. |
+ | visual style | Page 1: `classic_style` uses the first byte reserved after the VFO digital settings. Zero uses the build's default style. One uses RadioFoundry styling and boot artwork. Two uses the centered Home layout with RadioFoundry boot artwork. The appended byte `home_name_first` is 1 for a larger channel name on Pink Home, 0 for the default frequency emphasis. Older records read 0. |
+ 
+ All of these are still layout 1: they were appended before any firmware with the settings store shipped. Page 0
